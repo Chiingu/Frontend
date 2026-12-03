@@ -1,0 +1,741 @@
+from fastapi import APIRouter, Depends, HTTPException, Response
+from sqlalchemy.orm import Session
+from sqlalchemy import delete
+from sqlalchemy.exc import SQLAlchemyError
+from redis.exceptions import RedisError
+
+from app.core.deps import get_current_user
+from app.services.provisioning import create_default_rules, create_default_wallets
+from app.core.database import get_db
+from app.core.redis_client import redis_client
+from app.gdpr.email import EmailError
+from app.models.models import TwoFactorRecoveryCode, User
+from app.services.email_verification import send_verification_email, token_key
+from app.core.token_transport import COOKIE_NAME
+
+from app.core.security import(
+    generate_totp_secret,
+    get_totp_uri,
+    verify_totp_code,
+    create_access_token,
+    hash_password,
+    verify_password,
+    generate_recovery_codes,
+    hash_recovery_code,
+    ACCESS_TOKEN_EXPIRE_MINUTES
+)
+from app.api.schemas import (
+    ResendVerificationRequest,
+    VerifyEmailRequest,
+    MessageResponse,
+    DisableTwoFactorRequest,
+    ForgotPasswordRequest,
+    ResetPasswordRequest,
+    Token, 
+    UserLogin, 
+    UserOut, 
+    UserRegister, 
+    TwoFactorSetupOut,
+    TwoFactorVerify,
+    RecoveryCodesOut,
+    RegenerateRecoveryCodesRequest,
+    ChangePassword,
+    ChangeInfo
+)
+
+from app.services.password_reset import (
+    reset_token_key,
+    send_password_reset_email,
+)
+
+from app.core.two_factor_rate_limit import (
+    check_2fa_rate_limit,
+    record_failed_2fa_attempt,
+    clear_2fa_rate_limit,
+)
+
+router = APIRouter(prefix="/api/auth", tags=["auth"])
+
+
+@router.post(
+    "/register",
+    response_model=UserOut,
+    status_code=201,
+)
+def register(
+    payload: UserRegister,
+    db: Session = Depends(get_db),
+):
+    email = str(payload.email).strip().lower()
+
+    if db.query(User).filter(User.email == email).first():
+        raise HTTPException(
+            status_code=400,
+            detail="An account with this email already exists",
+        )
+
+    if db.query(User).filter(
+        User.bank_account_id == payload.bank_account_id
+    ).first():
+        raise HTTPException(
+            status_code=400,
+            detail="This bank account is already linked to another user",
+        )
+
+    user = User(
+        full_name=payload.full_name,
+        email=email,
+        hashed_password=hash_password(payload.password),
+        bank_account_id=payload.bank_account_id,
+        email_verified=False,
+    )
+
+    try:
+        db.add(user)
+        db.flush()
+
+        create_default_wallets(user, db)
+        create_default_rules(user, db)
+
+        db.commit()
+        db.refresh(user)
+
+    except Exception:
+        db.rollback()
+        raise
+
+    # The account is already committed.
+    # Email failure must not cancel registration.
+    try:
+        send_verification_email(user)
+
+    except (EmailError, RedisError):
+        print(f"Could not initiate verification email for user {user.id}")
+    return user
+
+
+@router.post("/login", response_model=MessageResponse)
+def login(
+    payload: UserLogin,
+    response: Response,
+    db: Session = Depends(get_db),
+):
+    email = str(payload.email).strip().lower()
+
+    user = (
+        db.query(User)
+        .filter(User.email == email)
+        .first()
+    )
+
+    if (
+        not user
+        or not user.hashed_password
+        or not verify_password(
+            payload.password,
+            user.hashed_password,
+        )
+    ):
+        raise HTTPException(
+            status_code=401,
+            detail="Incorrect email or password",
+        )
+
+
+    if user.two_factor_enabled:
+        # Check the limit BEFORE evaluating the second factor.
+        if not payload.totp_code and not payload.recovery_code:
+            raise HTTPException(
+                status_code=401,
+                detail="2FA code required",
+            )
+
+        if payload.totp_code and payload.recovery_code:
+            raise HTTPException(
+                status_code=400,
+                detail="Provide exactly one 2FA method",
+            )
+
+        check_2fa_rate_limit(user.id)
+
+        if payload.totp_code:
+            if not verify_totp_code(
+                user.two_factor_secret,
+                payload.totp_code,
+            ):
+                record_failed_2fa_attempt(user.id)
+                raise HTTPException(
+                    status_code=401,
+                    detail="Invalid 2FA code",
+                )
+
+        else:
+            code_hash = hash_recovery_code(payload.recovery_code)
+
+            try:
+                result = db.execute(
+                    delete(TwoFactorRecoveryCode).where(
+                        TwoFactorRecoveryCode.user_id == user.id,
+                        TwoFactorRecoveryCode.code_hash == code_hash,
+                    )
+                )
+
+                if result.rowcount != 1:
+                    db.rollback()
+                    record_failed_2fa_attempt(user.id)
+
+                    raise HTTPException(
+                        status_code=401,
+                        detail="Invalid recovery code",
+                    )
+
+                db.commit()
+
+            except HTTPException:
+                raise
+
+            except Exception:
+                db.rollback()
+                raise
+
+        clear_2fa_rate_limit(user.id)
+
+    token = create_access_token(
+        user_id=user.id,
+        role=user.role.value,
+    )
+
+    response.set_cookie(
+        key=COOKIE_NAME,
+        value=token,
+        httponly=True,
+        secure=True,
+        samesite="lax",
+        max_age=ACCESS_TOKEN_EXPIRE_MINUTES * 60, # 24 hours, in seconds
+        path="/",
+    )
+
+    return MessageResponse(message="Login successful")
+
+
+@router.get("/me", response_model=UserOut)
+def get_me(current_user: User = Depends(get_current_user)):
+    return current_user
+
+@router.post("/2fa/setup", response_model=TwoFactorSetupOut)
+def setup_2fa(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    if current_user.two_factor_enabled:
+        raise HTTPException(
+            status_code=409,
+            detail="2FA is already enabled",
+        )
+
+    secret = generate_totp_secret()
+
+    current_user.two_factor_secret = secret
+    db.commit()
+
+    return TwoFactorSetupOut(
+        secret=secret,
+        provisioning_uri=get_totp_uri(
+            secret,
+            current_user.email,
+        ),
+    )
+
+@router.post("/2fa/verify", response_model=RecoveryCodesOut)
+def verify_2fa(
+    payload: TwoFactorVerify,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    if current_user.two_factor_enabled:
+        raise HTTPException(
+            status_code=409,
+            detail="2FA is already enabled",
+        )
+
+    if not current_user.two_factor_secret:
+        raise HTTPException(
+            status_code=400,
+            detail="2FA setup has not been started",
+        )
+
+    if not verify_totp_code(
+        current_user.two_factor_secret,
+        payload.code,
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid code",
+        )
+
+    codes = generate_recovery_codes()
+
+    try:
+        for code in codes:
+            db.add(
+                TwoFactorRecoveryCode(
+                    user_id=current_user.id,
+                    code_hash=hash_recovery_code(code),
+                )
+            )
+
+        current_user.two_factor_enabled = True
+        db.commit()
+
+    except Exception:
+        db.rollback()
+        raise
+
+    return RecoveryCodesOut(
+        message="2FA enabled. Save your recovery codes.",
+        recovery_codes=codes,
+    )
+
+
+@router.post(
+    "/2fa/recovery-codes/regenerate",
+    response_model=RecoveryCodesOut,
+)
+def regenerate_recovery_codes(
+    payload: RegenerateRecoveryCodesRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    if not current_user.two_factor_enabled:
+        raise HTTPException(
+            status_code=400,
+            detail="2FA is not enabled",
+        )
+
+    if (
+        not current_user.hashed_password
+        or not verify_password(
+            payload.password,
+            current_user.hashed_password,
+        )
+    ):
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid credentials",
+        )
+
+    if not verify_totp_code(
+        current_user.two_factor_secret,
+        payload.totp_code,
+    ):
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid credentials",
+        )
+
+    codes = generate_recovery_codes()
+
+    try:
+        db.execute(
+            delete(TwoFactorRecoveryCode).where(
+                TwoFactorRecoveryCode.user_id
+                == current_user.id
+            )
+        )
+
+        for code in codes:
+            db.add(
+                TwoFactorRecoveryCode(
+                    user_id=current_user.id,
+                    code_hash=hash_recovery_code(code),
+                )
+            )
+
+        db.commit()
+
+    except Exception:
+        db.rollback()
+        raise
+
+    return RecoveryCodesOut(
+        message="Recovery codes regenerated.",
+        recovery_codes=codes,
+    )
+
+
+
+@router.post(
+    "/email/resend",
+    response_model=MessageResponse,
+)
+def resend_verification(
+    payload: ResendVerificationRequest,
+    db: Session = Depends(get_db),
+):
+    generic_response = MessageResponse(
+        message=(
+            "If the account needs verification, "
+            "a verification email will be sent."
+        )
+    )
+
+    email = str(payload.email).strip().lower()
+
+    user = (
+        db.query(User)
+        .filter(User.email == email)
+        .first()
+    )
+
+    if user is None or user.email_verified:
+        return generic_response
+
+    cooldown_key = f"email_verify:cooldown:{user.id}"
+
+    cooldown_started = redis_client.set(
+        cooldown_key,
+        "1",
+        nx=True,
+        ex=60,
+    )
+
+    if not cooldown_started:
+        return generic_response
+
+    try:
+        send_verification_email(user)
+
+    except EmailError:
+        redis_client.delete(cooldown_key)
+
+        raise HTTPException(
+            status_code=503,
+            detail="Email service temporarily unavailable",
+        )
+
+    return generic_response
+
+@router.post(
+    "/email/verify",
+    response_model=MessageResponse,
+)
+def verify_email(
+    payload: VerifyEmailRequest,
+    db: Session = Depends(get_db),
+):
+    user_id = redis_client.getdel(
+        token_key(payload.token)
+    )
+
+    if user_id is None:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid or expired verification token",
+        )
+
+    user = (
+        db.query(User)
+        .filter(User.id == user_id)
+        .first()
+    )
+
+    if user is None:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid verification token",
+        )
+
+    if user.email_verified:
+        return MessageResponse(
+            message="Email already verified"
+        )
+
+    try:
+        user.email_verified = True
+        db.commit()
+
+    except SQLAlchemyError:
+        db.rollback()
+
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "Verification temporarily unavailable. "
+                "Please request another verification link."
+            ),
+        )
+
+    return MessageResponse(
+        message="Email verified successfully"
+    )
+
+
+@router.post("/2fa/disable", response_model=MessageResponse)
+def disable_2fa(
+    payload: DisableTwoFactorRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    if not current_user.two_factor_enabled:
+        raise HTTPException(
+            status_code=409,
+            detail="2FA is not enabled",
+        )
+
+    if (
+        not current_user.hashed_password
+        or not verify_password(
+            payload.password,
+            current_user.hashed_password,
+        )
+    ):
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid credentials",
+        )
+
+    if bool(payload.totp_code) == bool(payload.recovery_code):
+        raise HTTPException(
+            status_code=400,
+            detail="Provide exactly one 2FA method",
+        )
+
+    if payload.totp_code:
+        if (
+            not current_user.two_factor_secret
+            or not verify_totp_code(
+                current_user.two_factor_secret,
+                payload.totp_code,
+            )
+        ):
+            raise HTTPException(
+                status_code=401,
+                detail="Invalid credentials",
+            )
+
+    else:
+        code_hash = hash_recovery_code(payload.recovery_code)
+
+        existing_code = db.query(TwoFactorRecoveryCode.id).filter(
+            TwoFactorRecoveryCode.user_id == current_user.id,
+            TwoFactorRecoveryCode.code_hash == code_hash,
+        ).first()
+
+        if existing_code is None:
+            raise HTTPException(
+                status_code=401,
+                detail="Invalid credentials",
+            )
+
+    try:
+        db.execute(
+            delete(TwoFactorRecoveryCode).where(
+                TwoFactorRecoveryCode.user_id == current_user.id
+            )
+        )
+
+        current_user.two_factor_enabled = False
+        current_user.two_factor_secret = None
+
+        db.commit()
+
+    except Exception:
+        db.rollback()
+        raise
+
+    return MessageResponse(
+        message="Two-factor authentication disabled successfully"
+    )
+
+
+@router.post(
+    "/password/forgot",
+    response_model=MessageResponse,
+)
+def forgot_password(
+    payload: ForgotPasswordRequest,
+    db: Session = Depends(get_db),
+):
+    generic_response = MessageResponse(
+        message=(
+            "If an eligible account exists, "
+            "a password reset email will be sent."
+        )
+    )
+
+    email = str(payload.email).strip().lower()
+
+    user = (
+        db.query(User)
+        .filter(User.email == email)
+        .first()
+    )
+
+    if user is None or not user.hashed_password:
+        return generic_response
+
+    try:
+        send_password_reset_email(user)
+
+    except (EmailError, RedisError):
+        return generic_response
+
+    return generic_response
+
+
+@router.post(
+    "/password/reset",
+    response_model=MessageResponse,
+)
+def reset_password(
+    payload: ResetPasswordRequest,
+    db: Session = Depends(get_db),
+):
+    if len(payload.new_password.encode("utf-8")) > 72:
+        raise HTTPException(
+            status_code=422,
+            detail="Password must not exceed 72 UTF-8 bytes",
+        )
+
+    key = reset_token_key(payload.token)
+
+    try:
+        # Atomic: read and consume the token.
+        user_id = redis_client.getdel(key)
+
+    except RedisError:
+        raise HTTPException(
+            status_code=503,
+            detail="Password reset temporarily unavailable",
+        )
+
+    if user_id is None:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid or expired password reset token",
+        )
+
+    user = (
+        db.query(User)
+        .filter(User.id == user_id)
+        .first()
+    )
+
+    if user is None or not user.hashed_password:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid or expired password reset token",
+        )
+
+    try:
+        user.hashed_password = hash_password(
+            payload.new_password
+        )
+
+        db.commit()
+
+    except Exception:
+        db.rollback()
+
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "Password reset temporarily unavailable. "
+                "Please request a new reset link."
+            ),
+        )
+
+    return MessageResponse(
+        message="Password reset successfully"
+    )
+
+
+@router.post("/change-password", response_model=MessageResponse)
+def change_password(
+    payload: ChangePassword,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    if (payload.new_password != payload.confirm_new_password):
+        raise HTTPException(
+            status_code=422,
+            detail=("The new password do not match!")
+        )
+    if (payload.new_password == payload.current_password):
+        raise HTTPException(
+            status_code=400,
+            detail=("New password must not match the current password!")
+        )
+    if (not verify_password(payload.current_password, user.hashed_password)):
+        raise HTTPException(
+            status_code=401,
+            detail=("Incorrect current password!")
+        )
+
+    try:
+        user.hashed_password = hash_password(payload.new_password)
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise HTTPException(
+            status_code=500,
+            detail="Faild to change password!",
+        )
+
+    return MessageResponse(
+        message="Password chagned succesufully!"
+        )
+
+
+
+
+@router.patch("/update-info", response_model=MessageResponse)
+def update_info(payload: ChangeInfo,
+                current_user: User = Depends(get_current_user),
+                db: Session = Depends(get_db)):
+    user = (db.query(User).filter(User.id == current_user.id).first())
+
+    if user == None:
+        raise HTTPException(
+            status_code=404,
+            detail="User not found!"
+        )
+
+    email = None
+    account_id = None
+
+    if payload.new_email is not None:
+        email = db.query(User).filter(
+            payload.new_email == User.email,
+            User.id != user.id
+            ).first()
+
+    if payload.new_account_id is not None:
+        account_id = db.query(User).filter(
+            payload.new_account_id == User.bank_account_id,
+            User.id != user.id
+            ).first()
+
+    if email or account_id:
+        raise HTTPException(
+            status_code=409,
+            detail="An email or account identifier is in use"
+        )
+    try:
+        if payload.new_full_name is not None:
+            user.full_name = payload.new_full_name
+        if payload.new_email is not None:
+            user.email = payload.new_email
+        if payload.new_account_id is not None:
+            user.bank_account_id = payload.new_account_id
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise HTTPException(
+            status_code=500,
+            detail="Failed to update user info!"
+        )
+
+    return (MessageResponse(
+        message="User info updated successfully!"
+    ))

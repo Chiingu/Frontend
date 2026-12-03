@@ -1,0 +1,56 @@
+from fastapi import APIRouter, Depends, HTTPException
+from sqlalchemy.orm import Session
+
+from app.api.schemas import TransactionCreate, TransactionOut
+from app.core.database import get_db
+from app.core.deps import get_current_user
+from app.models.models import Transaction, User
+from app.api.schemas import TransactionOut
+from app.services.payment_processor import process_payment
+
+router = APIRouter(
+    prefix="/api/transactions", 
+    tags=["transactions"],
+)
+
+@router.post(
+        "/",
+        response_model=TransactionOut, 
+        status_code=201
+)
+def create_transaction(
+    payload: TransactionCreate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    try:
+        transaction = process_payment(
+            current_user, 
+            payload.reference, 
+            payload.amount, 
+            db
+        )
+    except RuntimeError:
+        raise HTTPException(
+            status_code=409,
+            detail="Another payment for this account is still being processed, try again shortly",
+        )
+    if transaction is None:
+        raise HTTPException(
+            status_code=400, 
+            detail="A transaction with this reference already exists"
+        )
+    return transaction
+
+
+@router.get("/", response_model=list[TransactionOut])
+def list_transactions(
+    db: Session = Depends(get_db), 
+    current_user: User = Depends(get_current_user)
+):
+    return (
+        db.query(Transaction)
+        .filter(Transaction.user_id == current_user.id)
+        .order_by(Transaction.created_at.desc())
+        .all()
+    )

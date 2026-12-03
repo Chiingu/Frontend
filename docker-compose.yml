@@ -1,0 +1,140 @@
+
+services:
+  postgres:
+    restart: unless-stopped
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+    ports:
+      - 5433:5432
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "${POSTGRES_USER}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  redis:
+    restart: unless-stopped
+    image: redis:8.10-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    ports:
+      - 6800:6800
+
+  bank-simulator:
+    restart: unless-stopped
+    build: bank-simulator/
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import socket; socket.create_connection(('localhost', 8001), 2)\""]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    ports:
+      - 8001:8001
+
+  backend:
+    restart: unless-stopped
+    build: backend/
+    ports:
+      - "8000:8000"
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
+      JWT_SECRET: ${JWT_SECRET}
+      REDIS_URL: redis://redis:6379/0
+      BANK_SIMULATOR_URL: http://bank-simulator:8001
+      AI_API_KEY: ${AI_API_KEY}
+      AI_BASE_URL: ${AI_BASE_URL}
+      AI_MODEL: ${AI_MODEL}
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+      POLL_INTERVAL_SECONDS: ${POLL_INTERVAL_SECONDS}
+      SMTP_HOST: "mailpit"
+      SMTP_PORT: "1025"
+      FRONTEND_EMAIL_VERIFY_URL: https://localhost/auth/verify-email
+      # FRONTEND_PASSWORD_RESET_URL: https://localhost/auth/reset-password
+
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      mailpit:
+        condition: service_healthy
+      bank-simulator:
+        condition: service_healthy
+
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8000/health')\""]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 20s
+
+  api-gateway:
+    ports:
+      - "3002:3000"
+    restart: unless-stopped
+    build: api-gateway/
+    environment:
+      JWT_SECRET: ${JWT_SECRET}
+      NODE_ENV: 'test1'
+      PORT: "3000"
+      FRONTEND_ORIGIN: "http://localhost:5173"
+      BACKEND_URL: "http://backend:8000"
+      REDIS_URL: redis://redis:6379/0
+    depends_on:
+      backend:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/api/health').then(r => { if (!r.ok) process.exit(1); }).catch(() => process.exit(1));"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+
+  frontend:
+    restart: unless-stopped
+    build: frontend/
+    depends_on:
+      backend:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://127.0.0.1/ >/dev/null || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  proxy:
+    restart: unless-stopped
+    image: caddy:2.11-alpine
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./proxy/Caddyfile:/etc/caddy/Caddyfile:ro,z
+      - proxy-caddy-data:/data
+    depends_on:
+      backend:
+        condition: service_healthy
+      frontend:
+        condition: service_healthy
+
+  mailpit:
+    restart: unless-stopped
+    image: axllent/mailpit:v1.31
+    ports:
+      - "8025:8025"
+
+volumes:
+  pgdata:
+  proxy-caddy-data:

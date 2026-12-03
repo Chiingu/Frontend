@@ -1,0 +1,53 @@
+@import "tailwindcss";
+
+/* Design tokens — use these (e.g. `text-ink`, `border-line`) instead of raw hex values. */
+@theme {
+  --color-background: #d6dbee;
+  --color-ink: #1b1e1c;
+  --color-muted: #757b75;
+  --color-line: #e2dfd7;
+  --color-sand: #f5f4f0;
+  --color-sand-light: #f9f9f7;
+  --color-field: #e2e5f1;
+  --color-accent: #8ba0cf;
+  --color-accent-hover: #7a8ebd;
+  --color-slate: #596489;
+  --color-slate-hover: #4c5677;
+  --color-forest: #42584c;
+  --color-divider: #c2c8d1;
+  --color-info: #2d4a6b;
+  --color-info-bg: #f0f5fa;
+  --color-info-line: #d5e2f0;
+
+  --shadow-card: 0 4px 20px rgba(0, 0, 0, 0.03);
+  --shadow-popover: 0 10px 25px rgba(0, 0, 0, 0.06);
+}
+
+/* Scrollable without a visible scrollbar (e.g. the mobile tab bar). */
+@utility scrollbar-none {
+  scrollbar-width: none;
+  &::-webkit-scrollbar {
+    display: none;
+  }
+}
+
+/* Fades the left / right edge of a horizontal scroller. Set --fade-start / --fade-end
+   (e.g. [--fade-end:2rem]) when there is hidden content on that side. */
+@utility scroll-fade-x {
+  mask-image: linear-gradient(
+    to right,
+    transparent,
+    #000 var(--fade-start, 0px),
+    #000 calc(100% - var(--fade-end, 0px)),
+    transparent
+  );
+}
+
+body {
+  background-color: var(--color-background);
+  color: var(--color-ink);
+}
+
+html {
+  font-size: 110%;
+}
