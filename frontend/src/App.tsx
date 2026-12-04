@@ -1,9 +1,10 @@
-import { useState } from "react";
 import { Routes, Route, Navigate } from "react-router-dom";
 import Rules from "./pages/Rules";
 import Onboarding from "./pages/Onboarding";
 import Signin from "./pages/Signin";
 import Signup from "./pages/Signup";
+import ForgotPassword from "./pages/ForgotPassword";
+import ResetPassword from "./pages/ResetPassword";
 import Home from "./pages/Home";
 import EnvelopesSetup from "./pages/EnvelopesSetup";
 import Envelopes from "./pages/Envelopes";
@@ -26,16 +27,15 @@ export default function App()
 
   return (
     <Routes>
-      {/* Authentication */}
       <Route element={<AuthLayout />}>
         <Route path="/signin" element={<Signin />} />
         <Route path="/signup" element={<Signup />} />
-        {/* Onboarding */}
+        <Route path="/forgot-password" element={<ForgotPassword />} />
+        <Route path="/auth/reset-password" element={<ResetPassword />} />
         <Route path="/onboarding" element={<Onboarding />} />
         <Route path="/onboarding/envelopes" element={<EnvelopesSetup />} />
       </Route>
 
-      {/* Main application */}
       <Route element={<AppLayout />}>
         <Route path="/home" element={<Home />} />
         <Route path="/envelopes" element={<Envelopes />} />
@@ -44,7 +44,6 @@ export default function App()
         <Route path="/analytics" element={<Analytics accessToken={accessToken} />} />
         <Route path="/assistant" element={<Assistant accessToken={accessToken} />} />
 
-        {/* Settings */}
         <Route path="/settings" element={<Settings />}>
           <Route index element={<Navigate to="account" replace />} />
           <Route path="account" element={<AccountSettings />} />
@@ -53,7 +52,6 @@ export default function App()
         </Route>
       </Route>
 
-      {/* Fallback */}
       <Route path="*" element={<Navigate to="/signin" replace />} />
     </Routes>
   );

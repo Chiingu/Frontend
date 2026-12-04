@@ -5,7 +5,7 @@ import Header from "./Header";
 export default function AuthLayout()
 {
   return (
-    <div className = "flex flex-col justify-between h-screen">
+    <div className="flex min-h-screen flex-col justify-between">
       <Header />
       <Outlet />
       <Footer />

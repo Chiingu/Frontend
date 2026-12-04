@@ -4,6 +4,7 @@ import { LockKeyhole, Settings, ShieldCheck } from "lucide-react";
 import Button from "../components/Button";
 import Highlights from "../components/Highlights";
 import Input from "../components/Input";
+import { useProfile } from "../lib/profile";
 import { apiFetch } from "../services/api";
 
 const highlights = [
@@ -27,6 +28,7 @@ const highlights = [
 export default function Onboarding() {
   const { state } = useLocation();
   const navigate = useNavigate();
+  const { updateProfile } = useProfile();
 
   const [fullName, setFullName] = useState("");
   const [rib, setRib] = useState("");
@@ -39,15 +41,13 @@ export default function Onboarding() {
 
   const last4 = rib.replace(/\D/g, "").slice(-4);
 
-  async function handleSubmit(e)
-  {
+  async function handleSubmit(e) {
     e.preventDefault();
     setError("");
     setLoading(true);
 
     try {
-      // Replace "/auth/signup" with your exact FastAPI endpoint
-      await apiFetch("/auth/signup", {
+      const user = await apiFetch("/api/auth/register", {
         method: "POST",
         body: JSON.stringify({
           full_name: fullName.trim(),
@@ -57,19 +57,33 @@ export default function Onboarding() {
         }),
       });
 
-      navigate("/onboarding/rules", { replace: true });
+      await apiFetch("/api/auth/login", {
+        method: "POST",
+        body: JSON.stringify({
+          email: state.email,
+          password: state.password,
+        }),
+      });
+
+      updateProfile({
+        firstName: user.full_name,
+        email: user.email,
+        accountLast4: user.bank_account_id.slice(-4),
+      });
+
+      navigate("/onboarding/envelopes", { replace: true });
     } catch (err) {
-      setError(err.message);
+      setError(err?.message || "Failed to create account");
     } finally {
       setLoading(false);
     }
   }
 
   return (
-    <main className="flex items-center justify-center gap-20">
-      <div>
-        <h1 className="text-4xl font-bold">Set up your AutoWallet</h1>
-        <p className="text-muted">
+    <main className="flex flex-col items-center justify-center gap-8 px-4 py-8 md:flex-row md:gap-20">
+      <div className="max-w-md text-center md:text-left">
+        <h1 className="text-3xl font-bold md:text-4xl">Set up your AutoWallet</h1>
+        <p className="mt-2 text-muted">
           Add your name and the account your clients pay into—it takes less than
           a minute.
         </p>
@@ -85,6 +99,7 @@ export default function Onboarding() {
           label="Full name"
           autoComplete="name"
           required
+          minLength={2}
           value={fullName}
           onChange={(e) => setFullName(e.target.value)}
           placeholder="e.g. Chris Redfield"
@@ -95,6 +110,7 @@ export default function Onboarding() {
           label="Account number (RIB)"
           inputMode="numeric"
           required
+          minLength={3}
           value={rib}
           onChange={(e) => setRib(e.target.value)}
           placeholder="•••• •••• •••• 4821"

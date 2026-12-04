@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState} from "react";
 import { useNavigate } from "react-router-dom";
 import { Check, ChevronDown, Globe, LogOut, User } from "lucide-react";
 import Card from "./Card";
@@ -11,14 +11,8 @@ const languages = [
   { code: "ar", label: "العربية" },
 ];
 
-interface HeaderProps {
-  /** Adds the signed-in user's info and sign-out button (app pages only). */
-  showUser?: boolean;
-  /** Optional content in the middle of the bar, e.g. the onboarding step tracker. */
-  children?: ReactNode;
-}
-
-export default function Header({ showUser = false, children }: HeaderProps) {
+export default function Header({ showUser = false, children })
+{
   const hasMiddle = Boolean(children);
 
   return (
@@ -28,9 +22,9 @@ export default function Header({ showUser = false, children }: HeaderProps) {
         className="flex items-center justify-between gap-3 px-4 sm:px-6"
       >
         <div className="flex shrink-0 items-center gap-3">
-          <img src="/logo.png" alt="" width={54} height={36} className="h-9 w-auto" />
-          {/* With a user menu or middle content there is no room for the name on phones (kept for screen readers). */}
-          <div className={cn("flex flex-col", (showUser || hasMiddle) && "max-sm:sr-only")}>
+          <img src="/logo.png" alt="AutoWallet" width={54} height={36} className="h-9 w-auto" />
+          {/* Hide brand text below md so the header fits comfortably on smaller screens. */}
+          <div className="hidden flex-col md:flex">
             <span className="text-lg font-bold tracking-tight text-ink">
               AutoWallet
             </span>

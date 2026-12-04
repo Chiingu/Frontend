@@ -5,8 +5,7 @@ import Button from "../components/Button";
 import Highlights from "../components/Highlights";
 import Input from "../components/Input";
 import TextLink from "../components/TextLink";
-
-const MIN_PASSWORD_LENGTH = 8;
+import { apiFetch } from "../services/api";
 
 const highlights = [
   {
@@ -26,32 +25,34 @@ const highlights = [
   },
 ];
 
-export default function Signup()
-{
+export default function Signin() {
   const navigate = useNavigate();
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
-  const [confirmPassword, setConfirmPassword] = useState("");
-  const [confirmError, setConfirmError] = useState("");
+  const [error, setError] = useState("");
 
-  function handleSubmit(e)
+  async function handleSubmit(e)
   {
     e.preventDefault();
-    if (password !== confirmPassword)
+    setError("");
+    try
     {
-      setConfirmError("Passwords do not match.");
-      return;
+      await apiFetch("/api/auth/login",
+      {
+        method: "POST",
+        body: JSON.stringify({ email: email.trim(), password }),
+      });
+      navigate("/home", { replace: true });
     }
-    navigate("/onboarding",{state: {email: email.trim(),password}});
+    catch (err) { setError(err?.message || "Sign in failed"); }
   }
 
   return (
-    <main className="flex items-center justify-center gap-20">
-      <div>
-        <h1 className="text-4xl font-bold">Create your AutoWallet account</h1>
-        <p className="text-muted">
-          It takes about two minutes. Then every client payment is split for
-          you.
+    <main className="flex flex-col items-center justify-center gap-8 px-4 py-8 md:flex-row md:gap-20">
+      <div className="max-w-md text-center md:text-left">
+        <h1 className="text-3xl font-bold md:text-4xl">Sign in to AutoWallet</h1>
+        <p className="mt-2 text-muted">
+          Welcome back. View your envelopes, rules and incoming payments.
         </p>
         <Highlights items={highlights} />
       </div>
@@ -75,49 +76,21 @@ export default function Signup()
           label="Password"
           type="password"
           value={password}
-          onChange={(e) => {
-            setPassword(e.target.value);
-            if (confirmError) setConfirmError("");
-          }}
-          autoComplete="new-password"
-          required
-          minLength={MIN_PASSWORD_LENGTH}
-          placeholder="••••••••"
-        />
-        <Input
-          id="confirmPassword"
-          label="Confirm password"
-          type="password"
-          value={confirmPassword}
-          onChange={(e) => {
-            setConfirmPassword(e.target.value);
-            if (confirmError) setConfirmError("");
-          }}
-          autoComplete="new-password"
+          onChange={(e) => setPassword(e.target.value)}
+          autoComplete="current-password"
           required
           placeholder="••••••••"
-          error={confirmError}
+          action={
+            <TextLink to="/forgot-password" className="text-xs">Forgot password?</TextLink>
+          }
         />
 
-        <label className="flex cursor-pointer items-start gap-2.5 text-xs leading-snug text-muted select-none">
-          <input
-            type="checkbox"
-            name="terms"
-            required
-            className="mt-0.5 size-4 cursor-pointer accent-accent"
-          />
-          <span className="relative top-0.5 right-1.5">
-            I agree to the <TextLink to="/terms">Terms of Service</TextLink> and{" "}
-            <TextLink to="/privacy">Privacy Policy</TextLink>.
-          </span>
-        </label>
+        {error && <p className="text-xs text-red-500">{error}</p>}
 
-        <Button type="submit" fullWidth>
-          Create account
-        </Button>
+        <Button type="submit" fullWidth>Sign in </Button>
 
         <span className="text-center text-xs leading-snug text-muted select-none">
-          Already have an account? <TextLink to="/signin">Sign in</TextLink>.
+          Don't have an account? <TextLink to="/signup">Create one</TextLink>.
         </span>
       </form>
     </main>
